@@ -1,17 +1,25 @@
 #!/usr/bin/env python3
 """Homeboy watchdog: checks every app and reports to Healthchecks.io (stdlib only).
 
-Healthchecks.io lives outside the Pi, so it also notices when the Pi, its power or the home
-internet is gone: it alerts when the pings stop. Every minute this script tests each group below
-and then
-  - all tests pass            -> pings the group's check ("still alive"),
-  - a test failed twice in a row -> pings <url>/fail with the reasons (instant alert, reasons in the message),
-  - a test failed once         -> stays quiet (a restart during a deploy must not wake anybody up).
+Runs every minute on both home servers (homeboy = Pi, homebigboy = ThinkCentre), each with its own groups.
+One outage should be one mail, so the checks are split by what they detect:
+  - "online" (Zuhause online): heartbeat from both hosts. Only its silence alarms (grace 10 min), so a dead
+    WLAN / internet / router is ONE mail instead of one per app.
+  - every app / host group: alarms only on an explicit <url>/fail (long timeout, silence never alarms).
+    A test failed twice in a row -> /fail with the reasons; once -> quiet (deploy restarts).
+  - "reach-<host>": each host checks the other over the LAN (its watchdog wrote state.json in the last
+    3 minutes). A dead Pi is reported by the ThinkCentre and vice versa, 10 minutes in a row -> /fail.
+Dependencies, so one cause gives one alarm: without internet nothing is pinged and public URLs are not judged
+(also not for 5 minutes after it came back, the tunnel reconnects); if every public URL fails at once, that is
+reported once in the "homeboy" group (tunnel/proxy), not per app; homebigboy skips its public URL while the Pi
+is unreachable or reports the tunnel down.
 
     watchdog.py              run all groups and ping
     watchdog.py --dry-run    run all groups, print the result, ping nothing
     watchdog.py ping KEY     send a success ping for KEY (used by the backup scripts)
-    watchdog.py maintenance on|off KEY   pause a group while its hardware is being worked on (auto-expires after 12 h)
+    watchdog.py maintenance on|off KEY   silence a group while it is being worked on (auto-expires after 12 h);
+                                         KEY = the host group (homeboy / homebigboy) also silences the other
+                                         host's "reach" check, so the Pi can be switched off
 """
 
 import json
@@ -38,37 +46,44 @@ SMART_GROWING = {5: "defekte Sektoren (ersetzt)", 187: "nicht korrigierbare Fehl
                  197: "wackelige Sektoren", 198: "unlesbare Sektoren", 178: "Reserveblöcke verbraucht",
                  181: "Schreibfehler", 182: "Löschfehler"}
 USER_AGENT = "homeboy-watchdog/1"
+NET_SETTLE = 300          # after the internet was gone: public URLs are not judged for 5 min (tunnel reconnects)
+INTERNET_PROBES = [("hc-ping.com", 443), ("1.1.1.1", 443), ("9.9.9.9", 443)]
+PEER_STALE = 180          # the other host's state.json older than this = its watchdog is not running
+PEER_FAILS = 10           # minutes in a row before "other host not reachable" alarms (a short WLAN drop stays quiet)
+HOST = socket.gethostname()
+PEERS = {"homeboy": "homebigboy", "homebigboy": "homeboy"}   # who watches whom (ssh alias = hostname)
+TUNNEL_HOST, TUNNEL_GROUP = "homeboy", "homeboy"             # cloudflared + proxy for every *.anmibu.com run here
 
-# Test specs: ("unit", name) ("http", url, ok) ("tcp", port) ("disk", path, max_percent) ("temp", max_celsius)
+# Test specs: ("unit", name) ("http", url, ok) ("public", url, ok: like http, but through the tunnel) ("tcp", port) ("disk", path, max_percent) ("temp", max_celsius)
 # ("mem", min_available_percent) ("media", folder: mounted disk answers and is not empty)
 # ("smart", /dev/disk/by-id/..., label, max_celsius: SMART health, growing error counters, temperature). For "http", ok is a set of status codes or "<500" (any answer from the app).
 GROUPS = {
     "wagerl": ("Wagerl", [
         ("unit", "wagerl"),
         ("http", "http://127.0.0.1:8220/health", {200}),
-        ("http", "https://wagerl.anmibu.com/health", {200}),
+        ("public", "https://wagerl.anmibu.com/health", {200}),
     ]),
     "buchnancials": ("Buchnancials", [
         ("unit", "buchnancials"),
         ("http", "http://127.0.0.1:8200/health", {200}),
-        ("http", "https://buchnancials.anmibu.com/health", {200}),
+        ("public", "https://buchnancials.anmibu.com/health", {200}),
     ]),
     "games": ("Games", [
         ("unit", "games"),
         ("http", "http://127.0.0.1:8210/", {200}),
-        ("http", "https://games.anmibu.com/", {200}),
+        ("public", "https://games.anmibu.com/", {200}),
     ]),
     "tourdesalon": ("Tour de Salon", [
         ("unit", "tourdesalon"),
         ("http", "http://127.0.0.1:8230/api/health", {200}),
-        ("http", "https://tourdesalon.anmibu.com/api/health", {200}),
+        ("public", "https://tourdesalon.anmibu.com/api/health", {200}),
     ]),
     "mcp": ("MCP-Server", [
         ("unit", "mcp-gateway"), ("unit", "mcp-gateway-site"), ("unit", "epaper-backend"),
         ("unit", "intervals-icu-backend"), ("unit", "system-status-backend"),
         ("http", "http://127.0.0.1:8001/", "<500"),       # gateway: answers 404/401, any answer means alive
         ("tcp", 8000), ("tcp", 8100), ("tcp", 8101),       # intervals.icu, e-paper, system status (no health URL)
-        ("http", "https://mcp.anmibu.com/", "<500"),
+        ("public", "https://mcp.anmibu.com/", "<500"),
     ]),
     "jellyfin": ("Jellyfin (Medien)", [
         ("http", "http://127.0.0.1:8096/health", {200}),   # Docker container, no user unit to ask
@@ -87,8 +102,7 @@ GROUPS = {
         ("smart", "/dev/disk/by-id/ata-Dogfish_SSD_256GB_KC20210317268", "System-SSD", 65),
     ]),
 }
-# homebigboy (ThinkCentre M75q, Ubuntu) runs its own copy of this watchdog, so a dead ThinkCentre is noticed
-# by its missing pings, independent of the Pi.
+# homebigboy (ThinkCentre M75q, Ubuntu) runs its own copy of this watchdog; the Pi watches that it keeps running.
 BIGBOY_GROUPS = {
     "homebigboy": ("Homebigboy (ThinkCentre)", [
         ("unit", "claude-remote-control"),
@@ -99,12 +113,17 @@ BIGBOY_GROUPS = {
     "skiwunder": ("Skiwunder", [
         ("unit", "skiwunder"),
         ("http", "http://100.107.75.124:8240/", {200}),
-        ("http", "https://skiwunder.anmibu.com/", {200}),
+        ("public", "https://skiwunder.anmibu.com/", {200}),
     ]),
 }
 ALL_GROUPS = {**GROUPS, **BIGBOY_GROUPS}   # setup_checks.py creates every check, each host only runs its own
-if socket.gethostname() == "homebigboy":
+if HOST == "homebigboy":
     GROUPS = BIGBOY_GROUPS
+# checks without a test group (names for setup_checks.py)
+ONLINE_KEY = "online"
+EXTRA_CHECKS = {ONLINE_KEY: "Zuhause online (Internet/WLAN)",
+                "reach-homeboy": "Pi (homeboy) erreichbar, geprüft vom ThinkCentre",
+                "reach-homebigboy": "ThinkCentre (homebigboy) erreichbar, geprüft vom Pi"}
 
 
 def check_unit(name):
@@ -239,7 +258,7 @@ def check_smart(device, label, max_celsius, now=None, reader=read_smart):
     return msg
 
 
-CHECKS = {"smart": check_smart, "unit": check_unit, "http": check_http, "tcp": check_tcp, "disk": check_disk, "temp": check_temp, "mem": check_mem, "media": check_media}
+CHECKS = {"smart": check_smart, "unit": check_unit, "http": check_http, "public": check_http, "tcp": check_tcp, "disk": check_disk, "temp": check_temp, "mem": check_mem, "media": check_media}
 
 
 def run_test(spec):
@@ -250,8 +269,50 @@ def run_test(spec):
         return f"Test {spec[0]} {spec[1:]} ist abgestürzt: {exc}"
 
 
-def run_group(tests):
-    return [msg for msg in (run_test(t) for t in tests) if msg]
+def run_group(tests, skip_public=False):
+    """-> (failures of local tests, failures of public tests, number of public tests run)."""
+    local, public, n_public = [], [], 0
+    for t in tests:
+        if t[0] == "public":
+            if skip_public:
+                continue
+            n_public += 1
+        msg = run_test(t)
+        if msg:
+            (public if t[0] == "public" else local).append(msg)
+    return local, public, n_public
+
+
+def internet_ok():
+    """Any of a few well-known hosts answers on 443. False = WLAN, router or provider is down."""
+    for host, port in INTERNET_PROBES:
+        try:
+            with socket.create_connection((host, port), timeout=5):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def read_peer(host):
+    """-> (the other host's watchdog state, None) or (None, German reason). Over the LAN by ssh."""
+    try:
+        r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host,
+                            "stat -c %Y monitoring/state.json && cat monitoring/state.json"],
+                           capture_output=True, text=True, timeout=20)
+    except subprocess.TimeoutExpired:
+        return None, f"{host} antwortet nicht (ssh hängt)"
+    if r.returncode != 0:
+        why = (r.stderr.strip().splitlines() or ["?"])[-1]
+        return None, f"{host} nicht erreichbar ({why})"
+    mtime, _, body = r.stdout.partition("\n")
+    age = time.time() - int(mtime)
+    if age > PEER_STALE:
+        return None, f"Watchdog auf {host} läuft seit {age / 60:.0f} min nicht mehr"
+    try:
+        return json.loads(body), None
+    except ValueError:
+        return {}, None
 
 
 def ping(url, body=None):
@@ -274,12 +335,12 @@ def load(path):
         return {}
 
 
-def decide(failures, previous_fails):
+def decide(failures, previous_fails, needed=FAILS_BEFORE_ALERT):
     """-> (action, consecutive_failures); action is 'ok', 'fail' or 'wait'."""
     if not failures:
         return "ok", 0
     count = previous_fails + 1
-    return ("fail" if count >= FAILS_BEFORE_ALERT else "wait"), count
+    return ("fail" if count >= needed else "wait"), count
 
 
 def in_maintenance(key, now=None):
@@ -292,46 +353,83 @@ def in_maintenance(key, now=None):
 
 
 def set_maintenance(key, on):
-    """on: pause the Healthchecks check (so the silence is not an alarm) and skip the group; off: the next success ping resumes it."""
+    """Skip the group (its check only alarms on /fail, so silence is fine). For the host group the other host
+    also stops checking that this one is reachable, so the machine may be switched off."""
     if key not in GROUPS:
         print(f"unbekannte Gruppe '{key}'", file=sys.stderr); return 1
     MAINT_DIR.mkdir(exist_ok=True)
     flag = MAINT_DIR / key
-    if not on:
+    if on:
+        flag.touch()
+    else:
         flag.unlink(missing_ok=True)
-        print(f"{key}: Wartung beendet, der naechste Lauf meldet wieder"); return 0
-    flag.touch()
-    url = load(CHECKS_FILE).get(key)
-    env = HERE / "healthchecks.env"   # only on the Pi; homebigboy has no API key, so it cannot pause its check
-    lines = env.read_text().splitlines() if env.exists() else []
-    api_key = next((l.split("=", 1)[1].strip() for l in lines if l.startswith("HC_API_KEY=")), None)
-    if url and api_key:
-        uuid = url.rstrip("/").rsplit("/", 1)[-1]
-        request = urllib.request.Request(f"https://healthchecks.io/api/v3/checks/{uuid}/pause", data=b"", method="POST",
-                                         headers={"X-Api-Key": api_key, "User-Agent": USER_AGENT})
-        try:
-            urllib.request.urlopen(request, timeout=15).read()
-            print(f"{key}: Wartung an, Check bei Healthchecks pausiert (laeuft nach {MAINT_MAX_HOURS} h von selbst ab)")
-        except (urllib.error.URLError, OSError) as exc:
-            print(f"{key}: Wartung an, aber Pausieren bei Healthchecks fehlgeschlagen ({exc}); es kann ein Alarm kommen")
+    print(f"{key}: Wartung {'an (laeuft nach %d h von selbst ab)' % MAINT_MAX_HOURS if on else 'beendet'}")
+    peer = PEERS.get(HOST)
+    if key == HOST and peer:
+        remote = f"monitoring/maintenance/reach-{HOST}"
+        cmd = f"mkdir -p monitoring/maintenance && touch {remote}" if on else f"rm -f {remote}"
+        r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", peer, cmd],
+                           capture_output=True, text=True, timeout=20)
+        print(f"{peer}: prueft {HOST} " + ("nicht mehr" if on else "wieder") if r.returncode == 0 else
+              f"{peer} nicht erreichbar, dort bitte selbst: python3 ~/monitoring/watchdog.py maintenance {'on' if on else 'off'} reach-{HOST}")
     return 0
 
 
-def run(dry=False):
+def run(dry=False, now=None):
+    now = time.time() if now is None else now
     urls, state = load(CHECKS_FILE), load(STATE_FILE)
+    names = {**{k: v[0] for k, v in GROUPS.items()}, **EXTRA_CHECKS}
+
+    online = internet_ok()
+    if not online:
+        state["offline_at"] = now
+    if online == bool(state.get("offline_logged")) and not dry:   # log only the change
+        print("Internet wieder da" if online else "Kein Internet: nichts wird gemeldet, öffentliche Adressen ruhen", flush=True)
+        state["offline_logged"] = not online
+    settling = now - float(state.get("offline_at", 0)) < NET_SETTLE   # tunnel and the other host still reconnecting
+
+    peer_host = PEERS.get(HOST)
+    reach_key = f"reach-{peer_host}" if peer_host else None
+    peer, peer_why = read_peer(peer_host) if peer_host else (None, None)
+
+    # Public URLs go through the tunnel on TUNNEL_HOST: not judged without internet, right after it came back,
+    # or (on the other host) while the tunnel host is unreachable or itself reports the tunnel down.
+    skip_public = not online or settling
+    if HOST != TUNNEL_HOST and peer_host == TUNNEL_HOST and (peer is None or peer.get("tunnel_down")):
+        skip_public = True
+
     active = [key for key in GROUPS if not in_maintenance(key)]
     with ThreadPoolExecutor(max_workers=len(GROUPS)) as pool:
-        results = dict(zip(active, pool.map(lambda key: run_group(GROUPS[key][1]), active)))
-    for key in GROUPS:
+        raw = dict(zip(active, pool.map(lambda key: run_group(GROUPS[key][1], skip_public), active)))
+    n_public = sum(r[2] for r in raw.values())
+    public_fails = [msg for r in raw.values() for msg in r[1]]
+    # every public URL down at once = one cause (tunnel, proxy, Cloudflare): one alarm in the tunnel group, not one per app
+    tunnel_down = HOST == TUNNEL_HOST and n_public >= 2 and len(public_fails) == n_public
+    results = {key: local + ([] if tunnel_down else public) for key, (local, public, _) in raw.items()}
+    if tunnel_down and TUNNEL_GROUP in results:
+        results[TUNNEL_GROUP].append(f"Keine App von außen erreichbar (Tunnel, Proxy oder Cloudflare), z. B. {public_fails[0]}")
+    state["tunnel_down"] = tunnel_down
+
+    needed = {}
+    if reach_key and not in_maintenance(reach_key):
+        if online and not settling:
+            results[reach_key] = [peer_why] if peer_why else []
+            needed[reach_key] = PEER_FAILS
+        else:
+            state[reach_key] = 0   # cannot report anyway, and the other host is probably just reconnecting too
+
+    for key in list(GROUPS) + ([reach_key] if reach_key else []):
         if key not in results:
             state[key] = 0
             state[f"{key}_logged"] = False
-            if dry:
-                print(f"{GROUPS[key][0]}: Wartung, wird uebersprungen")
-    pings = []
+            if dry and key in active + [reach_key]:
+                print(f"{names[key]}: ruht (kein Internet / gerade erst wieder da)")
+            elif dry:
+                print(f"{names[key]}: Wartung, wird uebersprungen")
+    pings = [(urls[ONLINE_KEY], None)] if online and urls.get(ONLINE_KEY) else []
     for key, failures in results.items():
-        name = GROUPS[key][0]
-        action, state[key] = decide(failures, int(state.get(key, 0)))
+        name = names[key]
+        action, state[key] = decide(failures, int(state.get(key, 0)), needed.get(key, FAILS_BEFORE_ALERT))
         line = f"{name}: " + ("ok" if not failures else "; ".join(failures))
         if dry:
             print(line, f"[{action}]" if failures else "")
@@ -342,17 +440,20 @@ def run(dry=False):
             print(f"{name}: wieder ok", flush=True)
         state[f"{key}_logged"] = bool(failures)
         url = urls.get(key)
-        if not url:
+        if not url or not online:
             continue
         if action == "ok":
             pings.append((url, None))
         elif action == "fail":
             pings.append((url + "/fail", line))
-    # In parallel: one slow ping (e.g. broken IPv6, ~40 s per ping) must not delay the others past the check's grace time
+    if dry:
+        print(f"Internet: {'ja' if online else 'NEIN'}{' (gerade erst wieder da)' if online and settling else ''}; "
+              f"öffentliche Adressen {'ruhen' if skip_public else 'geprüft'}")
+        return results
+    # In parallel: one slow ping (e.g. broken IPv6, ~40 s per ping) must not delay the others
     with ThreadPoolExecutor(max_workers=max(len(pings), 1)) as pool:
         list(pool.map(lambda args: ping(*args), pings))
-    if not dry:
-        STATE_FILE.write_text(json.dumps(state))
+    STATE_FILE.write_text(json.dumps(state))   # also the "I am alive" sign the other host reads
     return results
 
 

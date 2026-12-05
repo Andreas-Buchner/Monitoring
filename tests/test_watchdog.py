@@ -83,23 +83,92 @@ class WatchdogTests(unittest.TestCase):
         self.assertEqual(watchdog.decide(["x"], 1), ("fail", 2))
         self.assertEqual(watchdog.decide(["x"], 7), ("fail", 8))
 
-    def test_run_pings_success_or_fail_with_reasons(self):
-        sent = []
-        groups = {"a": ("A", []), "b": ("B", [("tcp", 9)])}
-        urls = {"a": "https://hc.example/a", "b": "https://hc.example/b"}
-        state = {}
-        with mock.patch.object(watchdog, "GROUPS", groups), \
-             mock.patch.object(watchdog, "load", lambda path: urls if path == watchdog.CHECKS_FILE else state), \
-             mock.patch.object(watchdog, "ping", lambda url, body=None: sent.append((url, body))), \
-             mock.patch.object(Path, "write_text", lambda self, text: state.update(json.loads(text))):
-            watchdog.run()
-            self.assertEqual(sent, [("https://hc.example/a", None)])        # b failed once: quiet
+    def harness(self, groups, host="homeboy", online=True, peer=({}, None), urls=None):
+        """Run watchdog.run() with fake groups, network and partner; returns (sent pings, state, run)."""
+        sent, state = [], {}
+        urls = urls or {**{k: f"https://hc.example/{k}" for k in groups}, "online": "https://hc.example/online",
+                        "reach-homebigboy": "https://hc.example/reach-homebigboy",
+                        "reach-homeboy": "https://hc.example/reach-homeboy"}
+        net = {"online": online, "peer": peer}
+        patches = [mock.patch.object(watchdog, "GROUPS", groups), mock.patch.object(watchdog, "HOST", host),
+                   mock.patch.object(watchdog, "internet_ok", lambda: net["online"]),
+                   mock.patch.object(watchdog, "read_peer", lambda h: net["peer"]),
+                   mock.patch.object(watchdog, "in_maintenance", lambda key, now=None: False),
+                   mock.patch.object(watchdog, "load", lambda path: urls if path == watchdog.CHECKS_FILE else dict(state)),
+                   mock.patch.object(watchdog, "ping", lambda url, body=None: sent.append((url, body))),
+                   mock.patch.object(Path, "write_text", lambda self, text: state.update(json.loads(text)))]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+        def run(now=1_000_000):
             sent.clear()
-            watchdog.run()
-            sent.sort()                                                      # pings go out in parallel
-            self.assertEqual(sent[0], ("https://hc.example/a", None))
-            self.assertEqual(sent[1][0], "https://hc.example/b/fail")        # failed twice: alert
-            self.assertIn("Port 9", sent[1][1])
+            watchdog.run(now=now)
+            return sorted(sent)
+        return net, state, run
+
+    def test_run_pings_success_or_fail_with_reasons(self):
+        net, state, run = self.harness({"a": ("A", []), "b": ("B", [("tcp", 9)])})
+        sent = run()
+        self.assertIn(("https://hc.example/a", None), sent)
+        self.assertIn(("https://hc.example/online", None), sent)            # heartbeat of the home network
+        self.assertFalse([u for u, _ in sent if "/b" in u])                  # b failed once: quiet
+        sent = run()
+        fail = [(u, b) for u, b in sent if u == "https://hc.example/b/fail"]  # failed twice: alert with reason
+        self.assertEqual(len(fail), 1)
+        self.assertIn("Port 9", fail[0][1])
+
+    def test_without_internet_nothing_is_pinged_and_public_urls_rest(self):
+        groups = {"a": ("A", [("public", "http://127.0.0.1:9/", {200})])}
+        net, state, run = self.harness(groups, online=False)
+        self.assertEqual(run(now=1000), [])
+        self.assertEqual(run(now=1060), [])
+        self.assertEqual(state["a"], 0)                                      # the dead public URL did not count
+        net["online"] = True
+        self.assertIn(("https://hc.example/a", None), run(now=1120))        # back, tunnel still settling: not judged
+        run(now=1180)
+        sent = run(now=1120 + watchdog.NET_SETTLE)                          # settled: now it counts (1st failure)
+        self.assertFalse([u for u, _ in sent if u.startswith("https://hc.example/a")])
+        self.assertIn("https://hc.example/a/fail", [u for u, _ in run(now=1180 + watchdog.NET_SETTLE)])
+
+    def test_all_public_urls_down_is_one_tunnel_alarm(self):
+        dead = ("public", "http://127.0.0.1:9/", {200})
+        groups = {"a": ("A", [dead]), "b": ("B", [dead]), "homeboy": ("Homeboy", [])}
+        net, state, run = self.harness(groups)
+        run()
+        sent = dict(run())
+        self.assertIn("https://hc.example/a", sent)                          # the apps stay quiet
+        self.assertIn("https://hc.example/b", sent)
+        self.assertIn("Tunnel", sent["https://hc.example/homeboy/fail"])     # one alarm for the cause
+        self.assertTrue(state["tunnel_down"])
+
+    def test_one_public_url_down_is_that_apps_alarm(self):
+        groups = {"a": ("A", [("public", "http://127.0.0.1:9/", {200})]),
+                  "b": ("B", [("public", f"http://127.0.0.1:{self.port}/ok", {200})]), "homeboy": ("Homeboy", [])}
+        net, state, run = self.harness(groups)
+        run()
+        urls = [u for u, _ in run()]
+        self.assertIn("https://hc.example/a/fail", urls)
+        self.assertIn("https://hc.example/homeboy", urls)
+
+    def test_other_host_unreachable_alarms_after_ten_minutes(self):
+        net, state, run = self.harness({"homeboy": ("Homeboy", [])}, peer=(None, "homebigboy nicht erreichbar"))
+        for minute in range(watchdog.PEER_FAILS - 1):
+            self.assertNotIn("https://hc.example/reach-homebigboy/fail", [u for u, _ in run(now=10_000 + 60 * minute)])
+        sent = dict(run(now=10_000 + 60 * watchdog.PEER_FAILS))
+        self.assertIn("nicht erreichbar", sent["https://hc.example/reach-homebigboy/fail"])
+        net["peer"] = ({}, None)
+        self.assertIn("https://hc.example/reach-homebigboy", dict(run(now=20_000)))
+
+    def test_thinkcentre_skips_its_public_url_while_the_pi_is_gone(self):
+        groups = {"skiwunder": ("Skiwunder", [("public", "http://127.0.0.1:9/", {200})])}
+        net, state, run = self.harness(groups, host="homebigboy", peer=(None, "homeboy nicht erreichbar"))
+        run(); sent = run()
+        self.assertIn(("https://hc.example/skiwunder", None), sent)          # not judged, the Pi alarm covers it
+        net["peer"] = ({"tunnel_down": True}, None)
+        run(); self.assertIn(("https://hc.example/skiwunder", None), run())  # Pi reports its tunnel down: same
+        net["peer"] = ({}, None)
+        run(); self.assertIn("https://hc.example/skiwunder/fail", [u for u, _ in run()])
 
     def test_ping_without_a_configured_check_is_harmless(self):
         with mock.patch.object(watchdog, "load", lambda path: {}):

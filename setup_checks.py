@@ -11,10 +11,13 @@ import sys
 import urllib.request
 from pathlib import Path
 
-from watchdog import ALL_GROUPS, CHECKS_FILE, HERE
+from watchdog import ALL_GROUPS, CHECKS_FILE, EXTRA_CHECKS, HERE, ONLINE_KEY
 
 API = "https://healthchecks.io/api/v3/checks/"
-# Backups report once a day; the services report every minute and may be silent for 2 + 3 minutes.
+# Backups report once a day. "Zuhause online" is the only check whose silence alarms within minutes (10 min grace:
+# a short WLAN drop stays quiet, a long one is ONE mail). All other watchdog checks alarm only on an explicit /fail;
+# their silence (Pi or internet gone) is covered by "Zuhause online" and the reach checks, so it may last 30 days.
+QUIET = {"timeout": 30 * 86400, "grace": 86400}
 BACKUPS = {"backup-buchnancials": "Backup Buchnancials", "backup-wagerl": "Backup Wagerl", "backup-secrets": "Backup Secrets"}
 
 
@@ -35,9 +38,15 @@ def upsert(key, payload):
 def main():
     key = api_key()
     urls = {}
+    urls[ONLINE_KEY] = upsert(key, {"name": f"Homeboy: {EXTRA_CHECKS[ONLINE_KEY]}", "timeout": 60, "grace": 600,
+                                    "desc": "Beide Server melden sich jede Minute. Schweigen sie 10 min: WLAN, Router oder Internet weg."})
     for group, (name, _tests) in ALL_GROUPS.items():
-        urls[group] = upsert(key, {"name": f"Homeboy: {name}", "timeout": 120, "grace": 180,
-                                   "desc": "Prüft Dienst und öffentliche Adresse. Meldet sich jede Minute."})
+        urls[group] = upsert(key, {"name": f"Homeboy: {name}", **QUIET,
+                                   "desc": "Alarm nur bei echtem Fehler (2 Läufe in Folge), mit Grund in der Mail. Netzausfall: siehe Zuhause online."})
+    for check in EXTRA_CHECKS:
+        if check != ONLINE_KEY:
+            urls[check] = upsert(key, {"name": f"Homeboy: {EXTRA_CHECKS[check]}", **QUIET,
+                                       "desc": "Der andere Server prüft übers Heimnetz, ob der Watchdog hier läuft. Alarm nach 10 min."})
     for group, name in BACKUPS.items():
         urls[group] = upsert(key, {"name": name, "timeout": 86400, "grace": 14400,
                                    "desc": "Meldet sich nach jedem erfolgreichen Backup (täglich)."})
