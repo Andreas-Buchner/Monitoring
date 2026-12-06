@@ -28,6 +28,7 @@ through the Pi's tunnel) while the Pi is unreachable or reports its tunnel down.
 | MCP-Server       | gateway, site, e-paper, intervals.icu, system status (services + ports), `https://mcp.anmibu.com` |
 | Homeboy          | cloudflared, claude-remote-control, disk < 90 %, CPU < 80 °C, RAM, SMART of the system SSD (< 65 °C) |
 | Homebigboy       | runs on the ThinkCentre itself (own copy of this repo, `GROUPS` picked by hostname): claude-remote-control, disk < 90 %, CPU < 90 °C (k10temp), RAM, NVMe SMART (< 75 °C) |
+| inky             | the e-paper loop on the Pi (system unit `homeboy`) and inky's API `http://192.168.8.25:5000/`; alarms only after 10 min (only a display, on WLAN) |
 | Skiwunder        | on homebigboy: service, `100.107.75.124:8240`, `https://skiwunder.anmibu.com` |
 | Backup *         | the backup scripts (Buchnancials, Wagerl, encrypted secrets bundle) ping after every successful run (daily, 4 h grace) |
 

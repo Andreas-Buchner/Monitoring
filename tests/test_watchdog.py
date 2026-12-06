@@ -160,6 +160,12 @@ class WatchdogTests(unittest.TestCase):
         net["peer"] = ({}, None)
         self.assertIn("https://hc.example/reach-homebigboy", dict(run(now=20_000)))
 
+    def test_inky_may_be_gone_ten_minutes(self):
+        net, state, run = self.harness({"inky": ("inky", [("tcp", 9)])})
+        for minute in range(watchdog.GROUP_FAILS["inky"] - 1):
+            self.assertNotIn("https://hc.example/inky/fail", [u for u, _ in run(now=10_000 + 60 * minute)])
+        self.assertIn("https://hc.example/inky/fail", [u for u, _ in run(now=20_000)])
+
     def test_thinkcentre_skips_its_public_url_while_the_pi_is_gone(self):
         groups = {"skiwunder": ("Skiwunder", [("public", "http://127.0.0.1:9/", {200})])}
         net, state, run = self.harness(groups, host="homebigboy", peer=(None, "homeboy nicht erreichbar"))

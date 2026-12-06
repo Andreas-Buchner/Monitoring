@@ -50,11 +50,12 @@ NET_SETTLE = 300          # after the internet was gone: public URLs are not jud
 INTERNET_PROBES = [("hc-ping.com", 443), ("1.1.1.1", 443), ("9.9.9.9", 443)]
 PEER_STALE = 180          # the other host's state.json older than this = its watchdog is not running
 PEER_FAILS = 10           # minutes in a row before "other host not reachable" alarms (a short WLAN drop stays quiet)
+GROUP_FAILS = {"inky": 10}   # groups that may be gone a while before it matters (inky: only a display, on WLAN)
 HOST = socket.gethostname()
 PEERS = {"homeboy": "homebigboy", "homebigboy": "homeboy"}   # who watches whom (ssh alias = hostname)
 TUNNEL_HOST, TUNNEL_GROUP = "homeboy", "homeboy"             # cloudflared + proxy for every *.anmibu.com run here
 
-# Test specs: ("unit", name) ("http", url, ok) ("public", url, ok: like http, but through the tunnel) ("tcp", port) ("disk", path, max_percent) ("temp", max_celsius)
+# Test specs: ("unit", name: user unit) ("sysunit", name: system unit) ("http", url, ok) ("public", url, ok: like http, but through the tunnel) ("tcp", port) ("disk", path, max_percent) ("temp", max_celsius)
 # ("mem", min_available_percent) ("media", folder: mounted disk answers and is not empty)
 # ("smart", /dev/disk/by-id/..., label, max_celsius: SMART health, growing error counters, temperature). For "http", ok is a set of status codes or "<500" (any answer from the app).
 GROUPS = {
@@ -101,6 +102,11 @@ GROUPS = {
         ("disk", "/", 90), ("temp", 80), ("mem", 8),
         ("smart", "/dev/disk/by-id/ata-Dogfish_SSD_256GB_KC20210317268", "System-SSD", 65),
     ]),
+    # inky (Pi Zero 2 W, 192.168.8.25) only shows what the e-paper loop here sends it; its API answers 404 on "/".
+    "inky": ("inky (E-Paper-Anzeige)", [
+        ("sysunit", "homeboy"),                              # the e-paper loop on this Pi (a system unit)
+        ("http", "http://192.168.8.25:5000/", "<500"),
+    ]),
 }
 # homebigboy (ThinkCentre M75q, Ubuntu) runs its own copy of this watchdog; the Pi watches that it keeps running.
 BIGBOY_GROUPS = {
@@ -126,8 +132,8 @@ EXTRA_CHECKS = {ONLINE_KEY: "Zuhause online (Internet/WLAN)",
                 "reach-homebigboy": "ThinkCentre (homebigboy) erreichbar, geprüft vom Pi"}
 
 
-def check_unit(name):
-    r = subprocess.run(["systemctl", "--user", "is-active", name], capture_output=True, text=True, timeout=10)
+def check_unit(name, scope="--user"):
+    r = subprocess.run(["systemctl", scope, "is-active", name], capture_output=True, text=True, timeout=10)
     state = r.stdout.strip() or "unknown"
     return None if state == "active" else f"Dienst {name} ist {state}"
 
@@ -258,7 +264,7 @@ def check_smart(device, label, max_celsius, now=None, reader=read_smart):
     return msg
 
 
-CHECKS = {"smart": check_smart, "unit": check_unit, "http": check_http, "public": check_http, "tcp": check_tcp, "disk": check_disk, "temp": check_temp, "mem": check_mem, "media": check_media}
+CHECKS = {"smart": check_smart, "unit": check_unit, "sysunit": lambda name: check_unit(name, "--system"), "http": check_http, "public": check_http, "tcp": check_tcp, "disk": check_disk, "temp": check_temp, "mem": check_mem, "media": check_media}
 
 
 def run_test(spec):
@@ -410,7 +416,7 @@ def run(dry=False, now=None):
         results[TUNNEL_GROUP].append(f"Keine App von außen erreichbar (Tunnel, Proxy oder Cloudflare), z. B. {public_fails[0]}")
     state["tunnel_down"] = tunnel_down
 
-    needed = {}
+    needed = {key: GROUP_FAILS[key] for key in results if key in GROUP_FAILS}
     if reach_key and not in_maintenance(reach_key):
         if online and not settling:
             results[reach_key] = [peer_why] if peer_why else []
