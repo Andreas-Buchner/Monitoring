@@ -74,11 +74,6 @@ GROUPS = {
         ("http", "http://127.0.0.1:8210/", {200}),
         ("public", "https://games.anmibu.com/", {200}),
     ]),
-    "tourdesalon": ("Tour de Salon", [
-        ("unit", "tourdesalon"),
-        ("http", "http://127.0.0.1:8230/api/health", {200}),
-        ("public", "https://tourdesalon.anmibu.com/api/health", {200}),
-    ]),
     "mcp": ("MCP-Server", [
         ("unit", "mcp-gateway"), ("unit", "mcp-gateway-site"), ("unit", "epaper-backend"),
         ("unit", "intervals-icu-backend"), ("unit", "system-status-backend"),
