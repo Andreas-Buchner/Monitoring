@@ -110,11 +110,11 @@ BIGBOY_GROUPS = {
         ("disk", "/", 90), ("temp", 90), ("mem", 8),
         ("smart", "/dev/disk/by-id/nvme-SAMSUNG_MZVL4512HBLU-00BL7_S67VNF0TB45439", "System-SSD", 75),
     ]),
-    # Skiwunder lives on homebigboy since 2026-11-20; the proxy on homeboy forwards to it over Tailscale.
-    "skiwunder": ("Skiwunder", [
-        ("unit", "skiwunder"),
+    # FIZ Alpin 27 (until 2026-12-16 Skiwunder) lives on homebigboy since 2026-11-20; the proxy on homeboy forwards to it over Tailscale.
+    "fizalpin": ("FIZ Alpin 27", [
+        ("unit", "fizalpin"),
         ("http", "http://100.107.75.124:8240/", {200}),
-        ("public", "https://skiwunder.anmibu.com/", {200}),
+        ("public", "https://fizalpin.anmibu.com/", {200}),
     ]),
 }
 ALL_GROUPS = {**GROUPS, **BIGBOY_GROUPS}   # setup_checks.py creates every check, each host only runs its own

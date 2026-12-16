@@ -167,14 +167,14 @@ class WatchdogTests(unittest.TestCase):
         self.assertIn("https://hc.example/inky/fail", [u for u, _ in run(now=20_000)])
 
     def test_thinkcentre_skips_its_public_url_while_the_pi_is_gone(self):
-        groups = {"skiwunder": ("Skiwunder", [("public", "http://127.0.0.1:9/", {200})])}
+        groups = {"fizalpin": ("FIZ Alpin 27", [("public", "http://127.0.0.1:9/", {200})])}
         net, state, run = self.harness(groups, host="homebigboy", peer=(None, "homeboy nicht erreichbar"))
         run(); sent = run()
-        self.assertIn(("https://hc.example/skiwunder", None), sent)          # not judged, the Pi alarm covers it
+        self.assertIn(("https://hc.example/fizalpin", None), sent)          # not judged, the Pi alarm covers it
         net["peer"] = ({"tunnel_down": True}, None)
-        run(); self.assertIn(("https://hc.example/skiwunder", None), run())  # Pi reports its tunnel down: same
+        run(); self.assertIn(("https://hc.example/fizalpin", None), run())  # Pi reports its tunnel down: same
         net["peer"] = ({}, None)
-        run(); self.assertIn("https://hc.example/skiwunder/fail", [u for u, _ in run()])
+        run(); self.assertIn("https://hc.example/fizalpin/fail", [u for u, _ in run()])
 
     def test_ping_without_a_configured_check_is_harmless(self):
         with mock.patch.object(watchdog, "load", lambda path: {}):

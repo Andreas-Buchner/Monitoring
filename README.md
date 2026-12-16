@@ -16,7 +16,7 @@ the Cloudflare tunnel) plus disk, temperature and memory, and reports to [Health
 
 Dependencies: without internet nothing is pinged and public URLs are not judged (also not for 5 min after the
 internet is back: the tunnel reconnects). If **every** public URL fails at once, that is one alarm in the Homeboy
-group ("Tunnel, Proxy oder Cloudflare") instead of one per app. homebigboy skips its public URL (Skiwunder goes
+group ("Tunnel, Proxy oder Cloudflare") instead of one per app. homebigboy skips its public URL (FIZ Alpin 27 goes
 through the Pi's tunnel) while the Pi is unreachable or reports its tunnel down.
 
 | Check            | Covers                                                                    |
@@ -29,7 +29,7 @@ through the Pi's tunnel) while the Pi is unreachable or reports its tunnel down.
 | Homeboy          | cloudflared, claude-remote-control, disk < 90 %, CPU < 80 °C, RAM, SMART of the system SSD (< 65 °C) |
 | Homebigboy       | runs on the ThinkCentre itself (own copy of this repo, `GROUPS` picked by hostname): claude-remote-control, disk < 90 %, CPU < 90 °C (k10temp), RAM, NVMe SMART (< 75 °C) |
 | inky             | the e-paper loop on the Pi (system unit `homeboy`) and inky's API `http://192.168.8.25:5000/`; alarms only after 10 min (only a display, on WLAN) |
-| Skiwunder        | on homebigboy: service, `100.107.75.124:8240`, `https://skiwunder.anmibu.com` |
+| FIZ Alpin 27        | on homebigboy: service, `100.107.75.124:8240`, `https://fizalpin.anmibu.com` |
 | Backup *         | the backup scripts (Buchnancials, Wagerl, encrypted secrets bundle) ping after every successful run (daily, 4 h grace) |
 
 A test that fails once is ignored (a restart during a deploy); the second failure in a row sends
@@ -41,7 +41,7 @@ A test that fails once is ignored (a restart during a deploy); the second failur
    Project Settings, and put it into `~/monitoring/healthchecks.env` as `HC_API_KEY=...` (`chmod 600`).
 2. `cd ~/monitoring && python3 setup_checks.py` creates/updates the checks (timeouts too) and writes the ping URLs
    to `checks.json` (on the Pi). homebigboy has no API key: its `checks.json` holds only its own keys
-   (`homebigboy`, `skiwunder`, `online`, `reach-homeboy`), copied from the Pi's.
+   (`homebigboy`, `fizalpin`, `online`, `reach-homeboy`), copied from the Pi's.
 3. In Healthchecks, open Integrations and add where the alerts go (email is on by default; Telegram,
    ntfy or Pushover give a push on the phone).
 
