@@ -52,6 +52,22 @@ class WatchdogTests(unittest.TestCase):
         self.assertIsNone(watchdog.check_tcp(self.port))
         self.assertIn("nimmt keine Verbindung", watchdog.check_tcp(9))
 
+    def test_codex_daemon_is_restarted_once(self):
+        with tempfile.TemporaryDirectory() as d:
+            state, codex = Path(d) / "status", Path(d) / "codex"
+            codex.write_text(f'#!/bin/sh\necho "{{\\"status\\":\\"$(cat {state})\\"}}"\n'); codex.chmod(0o755)
+            restarts = []
+            state.write_text("running")
+            self.assertIsNone(watchdog.check_codex(codex, lambda: restarts.append(1)))
+            self.assertEqual(restarts, [])
+            state.write_text("stopped")                       # crashed, a restart brings it back
+            with mock.patch("sys.stdout"):
+                self.assertIsNone(watchdog.check_codex(codex, lambda: (restarts.append(1), state.write_text("running"))))
+            self.assertEqual(restarts, [1])
+            state.write_text("stopped")                       # restart does not help -> failure
+            self.assertIn("Neustart half nicht", watchdog.check_codex(codex, lambda: restarts.append(1)))
+            self.assertIn("fehlt", watchdog.check_codex(Path(d) / "nope"))
+
     def test_thresholds(self):
         self.assertIsNone(watchdog.check_disk("/", 101))
         self.assertIn("voll", watchdog.check_disk("/", 0.0001))

@@ -93,7 +93,7 @@ GROUPS = {
         ("http", "http://127.0.0.1:8310/health", {200}),
     ]),
     "homeboy": ("Homeboy (Pi, Tunnel)", [
-        ("unit", "cloudflared"), ("unit", "claude-remote-control"),
+        ("unit", "cloudflared"), ("unit", "claude-remote-control"), ("codex",),
         ("disk", "/", 90), ("temp", 80), ("mem", 8),
         ("smart", "/dev/disk/by-id/ata-Dogfish_SSD_256GB_KC20210317268", "System-SSD", 65),
     ]),
@@ -106,7 +106,7 @@ GROUPS = {
 # homebigboy (ThinkCentre M75q, Ubuntu) runs its own copy of this watchdog; the Pi watches that it keeps running.
 BIGBOY_GROUPS = {
     "homebigboy": ("Homebigboy (ThinkCentre)", [
-        ("unit", "claude-remote-control"),
+        ("unit", "claude-remote-control"), ("codex",),
         ("disk", "/", 90), ("temp", 90), ("mem", 8),
         ("smart", "/dev/disk/by-id/nvme-SAMSUNG_MZVL4512HBLU-00BL7_S67VNF0TB45439", "System-SSD", 75),
     ]),
@@ -131,6 +131,38 @@ def check_unit(name, scope="--user"):
     r = subprocess.run(["systemctl", scope, "is-active", name], capture_output=True, text=True, timeout=10)
     state = r.stdout.strip() or "unknown"
     return None if state == "active" else f"Dienst {name} ist {state}"
+
+
+CODEX = Path.home() / ".local/bin/codex"
+
+
+def codex_status(codex=CODEX):
+    """'running' when the Codex app-server daemon (Remote Control for the ChatGPT app) is up."""
+    r = subprocess.run([str(codex), "app-server", "daemon", "version"], capture_output=True, text=True, timeout=20)
+    try:
+        return json.loads(r.stdout.strip().splitlines()[-1]).get("status", "unknown")
+    except (ValueError, IndexError, AttributeError):
+        return "unknown"
+
+
+def restart_codex():
+    # through the unit, so the daemon gets the unit's PATH (MCP servers like Playwright need node)
+    subprocess.run(["systemctl", "--user", "restart", "codex-remote"], capture_output=True, timeout=90)
+
+
+def check_codex(codex=CODEX, restart=restart_codex):
+    """codex-remote.service is a oneshot that starts a forking daemon, so the unit stays 'active' after a crash.
+    A stopped daemon is started once more; only when it still is not running that is a failure."""
+    if not Path(codex).exists():
+        return f"{codex} fehlt"
+    status = codex_status(codex)
+    if status == "running":
+        return None
+    restart()
+    if codex_status(codex) == "running":
+        print(f"Codex-Daemon war {status}, neu gestartet", flush=True)
+        return None
+    return f"Codex-Daemon (Remote Control) läuft nicht ({status}), Neustart half nicht"
 
 
 def check_http(url, ok):
@@ -259,7 +291,7 @@ def check_smart(device, label, max_celsius, now=None, reader=read_smart):
     return msg
 
 
-CHECKS = {"smart": check_smart, "unit": check_unit, "sysunit": lambda name: check_unit(name, "--system"), "http": check_http, "public": check_http, "tcp": check_tcp, "disk": check_disk, "temp": check_temp, "mem": check_mem, "media": check_media}
+CHECKS = {"smart": check_smart, "unit": check_unit, "codex": check_codex, "sysunit": lambda name: check_unit(name, "--system"), "http": check_http, "public": check_http, "tcp": check_tcp, "disk": check_disk, "temp": check_temp, "mem": check_mem, "media": check_media}
 
 
 def run_test(spec):
