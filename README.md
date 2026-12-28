@@ -36,12 +36,13 @@ Codex daemon (Remote Control for the ChatGPT app): `codex-remote.service` is a o
 daemon, so the test asks `codex app-server daemon version`; a stopped daemon is restarted once through the unit
 (logged), only when that does not help it counts as a failure.
 
-Fan (`fan.py`, homebigboy only, **log only, no alarm**): on 2026-12-28 the fan ran flat out without load and calmed
-down by itself, cause unknown. Every run logs speed, duty, all temperatures, CPU use and clock and the busiest
-programs to `fan/YYYY-MM.csv` (12 months). When the fan goes flat out, still is after 15 min, and calms down, a
-snapshot lands in `fan/events/` (sensors, chip registers, programs, system log of the 15 min before).
+Fan (`fan.py`, homebigboy only, **log only, no alarm**, own service `fan-log.service`, not part of the watchdog): on
+2026-12-28 the fan ran flat out without load and calmed down by itself, cause unknown. Measured every 5 seconds;
+`fan/YYYY-MM.csv` gets one line per minute (speed, duty, temperatures, CPU use and clock, busiest programs, highest
+values; 12 months). When the fan goes flat out, still is after 15 min, and calms down, a snapshot lands in
+`fan/events/` (last 10 minutes in 5-second steps, sensors, chip registers, programs, system log).
 `python3 fan.py` shows the last 24 hours. Linux has no driver for the chip (ITE IT8638), so its registers are read
-directly through `sudo`; nothing is changed.
+directly through `sudo`; nothing is changed. Unit: `fan-log.service` in this repo, linked into `~/.config/systemd/user/`.
 
 A test that fails once is ignored (a restart during a deploy); the second failure in a row sends
 `<ping-url>/fail` with the reasons, which shows up in the alert. App alerts arrive ~2 minutes after a failure,

@@ -33,8 +33,6 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-import fan
-
 HERE = Path(__file__).resolve().parent
 CHECKS_FILE = HERE / "checks.json"   # group key -> ping URL (written by setup_checks.py, secret)
 STATE_FILE = HERE / "state.json"     # consecutive failures per group
@@ -59,7 +57,7 @@ TUNNEL_HOST, TUNNEL_GROUP = "homeboy", "homeboy"             # cloudflared + pro
 
 # Test specs: ("unit", name: user unit) ("sysunit", name: system unit) ("http", url, ok) ("public", url, ok: like http, but through the tunnel) ("tcp", port) ("disk", path, max_percent) ("temp", max_celsius)
 # ("mem", min_available_percent) ("media", folder: mounted disk answers and is not empty)
-# ("smart", /dev/disk/by-id/..., label, max_celsius: SMART health, growing error counters, temperature) For "http", ok is a set of status codes or "<500" (any answer from the app).
+# ("smart", /dev/disk/by-id/..., label, max_celsius: SMART health, growing error counters, temperature). For "http", ok is a set of status codes or "<500" (any answer from the app).
 GROUPS = {
     "wagerl": ("Wagerl", [
         ("unit", "wagerl"),
@@ -502,11 +500,6 @@ def main(argv):
     if argv[:1] == ["maintenance"] and len(argv) == 3 and argv[1] in ("on", "off"):
         return set_maintenance(argv[2], argv[1] == "on")
     run(dry="--dry-run" in argv)
-    if HOST == "homebigboy" and "--dry-run" not in argv:
-        try:
-            fan.record()   # only a log, never an alarm; after the checks so it cannot delay or break them
-        except Exception as exc:
-            print(f"Lüfter-Protokoll: {exc!r}", flush=True)
     return 0
 
 

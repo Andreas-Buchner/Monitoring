@@ -8,11 +8,14 @@ the other ITE chips (checked 2026-12-28: tachometer and duty changed together, 5
 Nothing is ever changed: the only writes go to the chip's index port, which selects the register to read.
 
     fan.py           now and the last 24 hours, hour by hour (from the log)
-    fan.py --raw     read the chip once (needs root), JSON; this is what the watchdog calls through sudo
+    fan.py --watch   measure every 5 seconds and keep the log (fan-log.service)
+    fan.py --raw [--dump]   read the chip once (needs root), JSON
+    fan.py --stream  read it every 5 seconds (needs root); --watch starts this once through sudo
 
-Log: fan/YYYY-MM.csv, one line per watchdog run, kept for 12 months.
+Log: fan/YYYY-MM.csv, one line per minute with the last value and the highest of the minute, kept for 12 months.
 Snapshots: fan/events/<time>-<laut|anhaltend|leise>.txt when the fan goes flat out, still is after 15 minutes, and
-calms down: all sensors, chip registers, programs and the system log of the minutes before.
+calms down: the 5-second values of the last 10 minutes, all sensors, chip registers, programs and the system log.
+(Once a minute was too coarse: on 2026-12-28 at 14:36 it missed a whole minute at 100 % during a build.)
 """
 
 import csv
@@ -21,13 +24,13 @@ import os
 import subprocess
 import sys
 import time
+from collections import deque
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 FAN_DIR = HERE / "fan"
-STATE = FAN_DIR / "state.json"
-FIELDS = ["time", "rpm", "duty", "cpu_c", "nvme_c", "gpu_c", "chip1_c", "chip2_c", "chip3_c", "cpu_busy", "cpu_mhz",
-          "load1", "top"]
+FIELDS = ["time", "rpm", "rpm_max", "duty", "duty_max", "cpu_c", "cpu_max", "nvme_c", "gpu_c", "chip1_c", "chip2_c",
+          "chip3_c", "cpu_busy", "cpu_mhz", "load1", "top"]
 EVENTS = FAN_DIR / "events"
 KEEP_EVENTS = 300
 KEEP_MONTHS = 12
@@ -40,7 +43,8 @@ CLEAR_ON_READ = (1, 2, 3)        # interrupt status: reading resets it, so it is
 
 FULL_DUTY = 90                   # % from here on "flat out"
 FULL_MINUTES = 15                # still flat out after this long: one more snapshot
-GAP = 300                        # no measurement for longer than this: a running episode starts again
+EVERY = 5                        # seconds between two measurements
+HISTORY = 600                    # seconds of single measurements in a snapshot
 
 
 def read_chip(dump=False):
@@ -74,12 +78,15 @@ def rpm(count):
     return 0 if count in (0, 0xFFFF) else 675000 // count
 
 
-def read_fan(*options):
-    r = subprocess.run(["sudo", "-n", sys.executable, "-I", str(HERE / "fan.py"), "--raw", *options],
-                       capture_output=True, text=True, timeout=15)
-    if r.returncode:
-        raise RuntimeError((r.stderr.strip().splitlines() or ["?"])[-1])
-    return json.loads(r.stdout)
+def stream():
+    """Root side of --watch: one JSON line every 5 seconds, until nobody reads them any more."""
+    while True:
+        try:
+            values = read_chip()
+        except Exception as exc:
+            values = {"error": str(exc)}
+        print(json.dumps({"at": time.time(), "cpu_c": hwmon("k10temp"), **values}), flush=True)
+        time.sleep(EVERY)
 
 
 def hwmon(name):
@@ -97,7 +104,7 @@ def read_system():
     out = subprocess.run(["top", "-b", "-n2", "-d1", "-w200"], capture_output=True, text=True, timeout=15,
                          env={**os.environ, "LC_ALL": "C"}).stdout
     busy, programs = parse_top(out, os.cpu_count() or 1)
-    return {"cpu_c": hwmon("k10temp"), "nvme_c": hwmon("nvme"), "gpu_c": hwmon("amdgpu"),
+    return {"nvme_c": hwmon("nvme"), "gpu_c": hwmon("amdgpu"),
             "cpu_busy": busy, "cpu_mhz": cpu_mhz(),
             "load1": round(os.getloadavg()[0], 2), "top": programs}
 
@@ -144,7 +151,7 @@ def output(*command):
         return f"({exc})"
 
 
-def snapshot(kind, now, row):
+def snapshot(kind, now, row, history=()):
     """Everything that could explain a change of the fan, as one text file."""
     EVENTS.mkdir(parents=True, exist_ok=True)
     journal = output("sudo", "-n", "journalctl", "--since", "-15 min", "--no-pager", "-o", "short-iso")
@@ -153,6 +160,9 @@ def snapshot(kind, now, row):
                and 'apparmor="DENIED"' not in line][-1500:]
     parts = {
         "Messung": "\n".join(f"{k}: {v}" for k, v in row.items()),
+        "Letzte 10 Minuten": "\n".join(
+            f"{time.strftime('%H:%M:%S', time.localtime(h['at']))}  {h['rpm']:>5} U/min {h['duty']:>4} %  CPU {h['cpu_c']} °C"
+            f"  Chip {h.get('chip1_c')} / {h.get('chip2_c')} / {h.get('chip3_c')} °C" for h in history),
         "Chip-Register": output("sudo", "-n", sys.executable, "-I", str(HERE / "fan.py"), "--raw", "--dump"),
         "Sensoren": output("sensors"),
         "Laufzeit": output("uptime"),
@@ -166,40 +176,59 @@ def snapshot(kind, now, row):
         old.unlink()
 
 
-def record(now=None, fan=read_fan, system=read_system, snap=snapshot):
-    """One line for the log, and a snapshot when the fan goes flat out, stays there or calms down."""
-    now = time.time() if now is None else now
+class Recorder:
+    """Takes the single measurements: one log line per minute, a snapshot when the fan goes flat out, stays or calms."""
+
+    def __init__(self, system=read_system, snap=snapshot):
+        self.system, self.snap = system, snap
+        self.minute, self.samples = None, []
+        self.history = deque(maxlen=HISTORY // EVERY)
+        self.full_since, self.long, self.error = None, False, None
+
+    def add(self, sample):
+        minute = int(sample["at"] // 60)
+        if self.minute is not None and minute != self.minute:
+            self.write()
+        self.minute = minute
+        self.samples.append(sample)
+        error = sample.get("error")
+        if error != self.error:   # only the change goes to the journal
+            print(f"Lüfter nicht lesbar: {error}" if error else "Lüfter wieder lesbar", flush=True)
+            self.error = error
+        if error:
+            return
+        self.history.append(sample)
+        kind = None
+        if sample["duty"] >= FULL_DUTY:
+            if self.full_since is None:
+                self.full_since, kind = sample["at"], "laut"
+            elif not self.long and sample["at"] - self.full_since >= FULL_MINUTES * 60:
+                self.long, kind = True, "anhaltend"
+        elif self.full_since is not None:
+            self.full_since, self.long, kind = None, False, "leise"
+        if kind:
+            self.snap(kind, sample["at"], {**sample, **self.system()}, list(self.history))
+
+    def write(self):
+        good = [s for s in self.samples if "error" not in s]
+        at = self.minute * 60
+        row = {k: v for k, v in (good or self.samples)[-1].items() if k in FIELDS}
+        if good:
+            row.update(rpm_max=max(s["rpm"] for s in good), duty_max=max(s["duty"] for s in good))
+        row["cpu_max"] = max((s["cpu_c"] or 0 for s in self.samples))
+        write_log({"time": time.strftime("%Y-%m-%d %H:%M", time.localtime(at)), **row, **self.system()}, at)
+        self.samples = []
+
+
+def watch():
     FAN_DIR.mkdir(exist_ok=True)
-    try:
-        state = json.loads(STATE.read_text())
-    except (OSError, ValueError):
-        state = {}
-    if now - state.get("last", now) > GAP:
-        state = {}
-    state["last"] = now
-    values = {}
-    try:
-        values = fan()
-        state.pop("error", None)
-    except Exception as exc:
-        if state.get("error") != str(exc):   # only the change goes to the journal
-            print(f"Lüfter nicht lesbar: {exc}", flush=True)
-        state["error"] = str(exc)
-    row = {"time": time.strftime("%Y-%m-%d %H:%M", time.localtime(now)), **values, **system()}
-    write_log(row, now)
-    kind = None
-    if values:
-        if values["duty"] >= FULL_DUTY:
-            if "full" not in state:
-                state["full"], kind = now, "laut"
-            elif now - state["full"] >= FULL_MINUTES * 60 and not state.get("long"):
-                state["long"], kind = True, "anhaltend"
-        elif "full" in state:
-            state.pop("full"); state.pop("long", None)
-            kind = "leise"
-    STATE.write_text(json.dumps(state))
-    if kind:
-        snap(kind, now, row)
+    recorder = Recorder()
+    # one sudo for the whole run instead of one per measurement (each writes three lines to the system log)
+    with subprocess.Popen(["sudo", "-n", sys.executable, "-I", str(HERE / "fan.py"), "--stream"],
+                          stdout=subprocess.PIPE, text=True) as reader:
+        for line in reader.stdout:
+            recorder.add(json.loads(line))
+    return 1   # the reader ended: systemd starts both again
 
 
 def show(hours=24):
@@ -220,10 +249,10 @@ def show(hours=24):
         by_hour.setdefault(r["time"][:13], []).append(r)
     for hour, part in by_hour.items():
         speeds = [int(r["rpm"]) for r in part]
-        print(f"{hour} Uhr {min(speeds):>10} {sum(speeds) // len(speeds):>7} {max(speeds):>5}"
-              f" {max(float(r['cpu_c'] or 0) for r in part):>11.0f}"
+        print(f"{hour} Uhr {min(speeds):>10} {sum(speeds) // len(speeds):>7} {max(int(r['rpm_max'] or r['rpm']) for r in part):>5}"
+              f" {max(float(r['cpu_max'] or r['cpu_c'] or 0) for r in part):>11.0f}"
               f" {sum(int(r['cpu_busy']) for r in part) / len(part):>9.0f} %"
-              f" {sum(int(r['duty']) >= FULL_DUTY for r in part):>8} min")
+              f" {sum(int(r['duty_max'] or r['duty']) >= FULL_DUTY for r in part):>8} min")
     events = sorted(EVENTS.glob("*.txt"))[-10:]
     if events:
         print("\nLetzte Momentaufnahmen:", *events, sep="\n")
@@ -232,5 +261,12 @@ def show(hours=24):
 if __name__ == "__main__":
     if "--raw" in sys.argv:
         print(json.dumps(read_chip("--dump" in sys.argv)))
+    elif "--stream" in sys.argv:
+        try:
+            stream()
+        except BrokenPipeError:
+            os._exit(0)
+    elif "--watch" in sys.argv:
+        sys.exit(watch())
     else:
         show()
