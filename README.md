@@ -27,7 +27,7 @@ through the Pi's tunnel) while the Pi is unreachable or reports its tunnel down.
 | Jellyfin         | `127.0.0.1:8096/health` (Docker container), media disk mounted and readable (`/mnt/media/Medien/Filme`, `/Serien`), disk < 95 %, SMART of the media disk (healthy, no growing error counters, < 55 °C) |
 | MCP-Server       | gateway, site, e-paper, intervals.icu, system status (services + ports), `https://mcp.anmibu.com` |
 | Homeboy          | cloudflared, claude-remote-control, Codex daemon, disk < 90 %, CPU < 80 °C, RAM, SMART of the system SSD (< 65 °C) |
-| Homebigboy       | runs on the ThinkCentre itself (own copy of this repo, `GROUPS` picked by hostname): claude-remote-control, Codex daemon, disk < 90 %, CPU < 90 °C (k10temp), RAM, NVMe SMART (< 75 °C) |
+| Homebigboy       | runs on the ThinkCentre itself (own copy of this repo, `GROUPS` picked by hostname): claude-remote-control, Codex daemon, disk < 90 %, CPU < 90 °C (k10temp), RAM, NVMe SMART (< 75 °C), fan (see below) |
 | inky             | the e-paper loop on the Pi (system unit `homeboy`) and inky's API `http://192.168.8.25:5000/`; alarms only after 10 min (only a display, on WLAN) |
 | FIZ Alpin 27        | on homebigboy: service, `100.107.75.124:8240`, `https://fizalpin.anmibu.com` |
 | Backup *         | the backup scripts (Buchnancials, Wagerl, encrypted secrets bundle) ping after every successful run (daily, 4 h grace) |
@@ -35,6 +35,12 @@ through the Pi's tunnel) while the Pi is unreachable or reports its tunnel down.
 Codex daemon (Remote Control for the ChatGPT app): `codex-remote.service` is a oneshot that starts a forking
 daemon, so the test asks `codex app-server daemon version`; a stopped daemon is restarted once through the unit
 (logged), only when that does not help it counts as a failure.
+
+Fan (`fan.py`, homebigboy only): on 2026-12-28 the fan ran flat out without load and calmed down by itself, cause
+unknown. Every run logs speed, duty, temperatures, CPU use and the busiest programs to `fan/YYYY-MM.csv` (kept
+12 months). Alarm: flat out for 15 min although the CPU is cool and idle, fan standing still with a warm CPU, or
+not readable for 15 min. `python3 fan.py` shows the last 24 hours. Linux has no driver for the chip (ITE IT8638),
+so its registers are read directly through `sudo`; nothing is changed.
 
 A test that fails once is ignored (a restart during a deploy); the second failure in a row sends
 `<ping-url>/fail` with the reasons, which shows up in the alert. App alerts arrive ~2 minutes after a failure,

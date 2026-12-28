@@ -33,6 +33,8 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import fan
+
 HERE = Path(__file__).resolve().parent
 CHECKS_FILE = HERE / "checks.json"   # group key -> ping URL (written by setup_checks.py, secret)
 STATE_FILE = HERE / "state.json"     # consecutive failures per group
@@ -57,7 +59,8 @@ TUNNEL_HOST, TUNNEL_GROUP = "homeboy", "homeboy"             # cloudflared + pro
 
 # Test specs: ("unit", name: user unit) ("sysunit", name: system unit) ("http", url, ok) ("public", url, ok: like http, but through the tunnel) ("tcp", port) ("disk", path, max_percent) ("temp", max_celsius)
 # ("mem", min_available_percent) ("media", folder: mounted disk answers and is not empty)
-# ("smart", /dev/disk/by-id/..., label, max_celsius: SMART health, growing error counters, temperature). For "http", ok is a set of status codes or "<500" (any answer from the app).
+# ("smart", /dev/disk/by-id/..., label, max_celsius: SMART health, growing error counters, temperature)
+# ("fan",): homebigboy only, logs the fan every minute (fan.py) and alarms when it is stuck. For "http", ok is a set of status codes or "<500" (any answer from the app).
 GROUPS = {
     "wagerl": ("Wagerl", [
         ("unit", "wagerl"),
@@ -107,7 +110,7 @@ GROUPS = {
 BIGBOY_GROUPS = {
     "homebigboy": ("Homebigboy (ThinkCentre)", [
         ("unit", "claude-remote-control"), ("codex",),
-        ("disk", "/", 90), ("temp", 90), ("mem", 8),
+        ("disk", "/", 90), ("temp", 90), ("mem", 8), ("fan",),
         ("smart", "/dev/disk/by-id/nvme-SAMSUNG_MZVL4512HBLU-00BL7_S67VNF0TB45439", "System-SSD", 75),
     ]),
     # FIZ Alpin 27 (until 2026-12-16 Skiwunder) lives on homebigboy since 2026-11-20; the proxy on homeboy forwards to it over Tailscale.
@@ -291,7 +294,7 @@ def check_smart(device, label, max_celsius, now=None, reader=read_smart):
     return msg
 
 
-CHECKS = {"smart": check_smart, "unit": check_unit, "codex": check_codex, "sysunit": lambda name: check_unit(name, "--system"), "http": check_http, "public": check_http, "tcp": check_tcp, "disk": check_disk, "temp": check_temp, "mem": check_mem, "media": check_media}
+CHECKS = {"smart": check_smart, "fan": lambda: fan.check(), "unit": check_unit, "codex": check_codex, "sysunit": lambda name: check_unit(name, "--system"), "http": check_http, "public": check_http, "tcp": check_tcp, "disk": check_disk, "temp": check_temp, "mem": check_mem, "media": check_media}
 
 
 def run_test(spec):
